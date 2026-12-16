@@ -42,6 +42,7 @@ path=(
   /usr/local/{bin,sbin}
   $HOME/.local/bin
   /opt/homebrew/bin
+  /usr/local/texlive/2026/bin/universal-darwin
   $path
 )
 

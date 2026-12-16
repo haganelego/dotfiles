@@ -50,30 +50,22 @@ EOF
   fi
 }
 
-# セッション一覧を整形してソート
-sessions=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | while read -r s; do
-  if [ "$(echo "$s" | cut -c2)" = " " ]; then
-    echo "$(echo "$s" | cut -c3-)|$s"
-  else
-    echo "$s|$s"
-  fi
-done | sort | cut -d'|' -f2)
-
-# tmuxセッション一覧をfzfで表示
-result=$(echo "$sessions" |
-  fzf --prompt="Session: " \
-    --preview='tmux list-windows -t {} -F "#{window_index}: #{window_name}"' \
-    --preview-window=right:20% \
-    --expect=ctrl-q,ctrl-t,ctrl-r \
-    --no-select-1 \
-    --header='Enter: switch/attach | ^Q: kill | ^T: new | ^R: rename')
-
-if [ -z "$result" ]; then
+# プレビュー（fzfから呼ばれる）
+if [ "$1" = "--preview" ]; then
+  case "$2" in
+  S)
+    tmux list-windows -t "$3" -F '#{window_index}: #{window_name}#{?window_active, *,} (#{window_panes} panes)'
+    ;;
+  W)
+    # 末尾の空行を削ってアクティブペインの内容を表示
+    tmux capture-pane -ep -t "$4" |
+      awk '{l[NR]=$0} /[^[:space:]]/{n=NR} END{for(i=1;i<=n;i++)print l[i]}'
+    ;;
+  esac
   exit 0
 fi
 
-key=$(echo "$result" | sed -n '1p')
-session=$(echo "$result" | sed -n '2p')
+self=${0:A}
 
 # セッションにアタッチまたは切り替える共通関数
 switch_or_attach() {
@@ -87,58 +79,157 @@ switch_or_attach() {
   fi
 }
 
-case "$key" in
-ctrl-q)
-  if [ -n "$session" ]; then
-    echo -n "Kill session '$session'? (y/N): "
-    read -r answer
-    if [[ "$answer" =~ ^[yY]$ ]]; then
-      # tmux内にいる場合のみカレントセッションかチェック
-      if [ -n "$TMUX" ]; then
-        current_session=$(tmux display-message -p '#S')
-        if [ "$session" = "$current_session" ]; then
-          tmux switch-client -n
-        fi
+# セッション/ウィンドウのツリーを rows に作る
+# 各行: 種別(S/W) \t セッションID \t ウィンドウID \t 表示文字列
+build_rows() {
+  rows=()
+  pos=1
+
+  local current_window=""
+  if [ -n "$TMUX" ]; then
+    current_window=$(tmux display-message -p '#{window_id}')
+  fi
+
+  # アイコンを除いた名前でセッションをソート
+  local sorted
+  sorted=$(tmux list-sessions -F '#{session_id} #{session_attached} #{session_name}' 2>/dev/null |
+    while read -r sid attached name; do
+      if [ "${name[2]}" = " " ]; then
+        echo "${name[3,-1]}|$sid|$attached|$name"
+      else
+        echo "$name|$sid|$attached|$name"
       fi
-      tmux kill-session -t "$session"
-      echo "Session '$session' killed."
-    else
-      echo "Cancelled."
+    done | sort | cut -d'|' -f2-)
+
+  local sid attached name wid index active wname branch mark
+  local -a windows
+  while IFS='|' read -r sid attached name; do
+    [ -z "$sid" ] && continue
+    mark=""
+    [ "$attached" != "0" ] && mark=$' \e[2m(attached)\e[0m'
+    rows+=("S"$'\t'"$sid"$'\t'"-"$'\t'$'\e[1m'"$name"$'\e[0m'"$mark")
+
+    windows=("${(@f)$(tmux list-windows -t "$sid" -F '#{window_id} #{window_index} #{window_active} #{window_name}')}")
+    for w in $windows; do
+      read -r wid index active wname <<<"$w"
+      branch="├"
+      [ "$w" = "${windows[-1]}" ] && branch="└"
+      mark=""
+      [ "$active" = "1" ] && mark=" *"
+      rows+=("W"$'\t'"$sid"$'\t'"$wid"$'\t'"  $branch $index: $wname$mark")
+      # 初期カーソルを現在のウィンドウに合わせる
+      [ "$wid" = "$current_window" ] && pos=${#rows}
+    done
+  done <<<"$sorted"
+}
+
+# 削除対象が今いるセッションを消す場合は先に別セッションへ移る
+leave_if_current() {
+  local sid=$1
+  if [ -n "$TMUX" ]; then
+    if [ "$sid" = "$(tmux display-message -p '#{session_id}')" ]; then
+      tmux switch-client -n
     fi
   fi
-  ;;
+}
 
-ctrl-t)
-  echo -n "New session name: "
-  read -r new_session
-  if [ -n "$new_session" ]; then
-    icon=$(select_icon)
-    full_session_name="$icon $new_session"
-    tmux new-session -d -s "$full_session_name"
-    switch_or_attach "$full_session_name"
-  else
-    echo "Cancelled."
+while true; do
+  build_rows
+
+  # セッション/ウィンドウのツリーをfzfで表示
+  result=$({ (( ${#rows} )) && print -rl -- $rows } |
+    fzf --ansi --layout=reverse \
+      --delimiter='\t' --with-nth=4 \
+      --prompt="Session/Window: " \
+      --preview="$self --preview {1} {2} {3}" \
+      --preview-window=right:55%:follow \
+      --expect=ctrl-q,ctrl-t,ctrl-w,ctrl-r \
+      --no-select-1 \
+      --bind="load:pos($pos)" \
+      --header=$'Enter: switch | ^R: rename | ^Q: kill\n^T: new session | ^W: new window')
+
+  if [ -z "$result" ]; then
+    exit 0
   fi
-  ;;
 
-ctrl-r)
-  if [ -n "$session" ]; then
-    echo -n "New name for '$session': "
-    read -r new_name
-    if [ -n "$new_name" ]; then
+  key=$(echo "$result" | sed -n '1p')
+  IFS=$'\t' read -r type sid wid label <<<"$(echo "$result" | sed -n '2p')"
+
+  case "$key" in
+  ctrl-q)
+    if [ "$type" = "S" ]; then
+      session=$(tmux display-message -p -t "$sid" '#{session_name}')
+      echo -n "Kill session '$session'? (y/N): "
+      read -r answer
+      if [[ "$answer" =~ ^[yY]$ ]]; then
+        leave_if_current "$sid"
+        tmux kill-session -t "$sid"
+      fi
+    elif [ "$type" = "W" ]; then
+      window=$(tmux display-message -p -t "$wid" '#{window_index}: #{window_name}')
+      echo -n "Kill window '$window'? (y/N): "
+      read -r answer
+      if [[ "$answer" =~ ^[yY]$ ]]; then
+        # 最後のウィンドウを消すとセッションごと消える
+        if [ "$(tmux display-message -p -t "$wid" '#{session_windows}')" = "1" ]; then
+          leave_if_current "$sid"
+        fi
+        tmux kill-window -t "$wid"
+      fi
+    fi
+    ;;
+
+  ctrl-t)
+    echo -n "New session name: "
+    read -r new_session
+    if [ -n "$new_session" ]; then
       icon=$(select_icon)
-      full_session_name="$icon $new_name"
-      tmux rename-session -t "$session" "$full_session_name"
-      echo "Session renamed to '$full_session_name'."
-    else
-      echo "Cancelled."
+      new_sid=$(tmux new-session -d -P -F '#{session_id}' -s "${icon:+$icon }$new_session")
+      switch_or_attach "$new_sid"
+      exit 0
     fi
-  fi
-  ;;
+    ;;
 
-*)
-  if [ -n "$session" ]; then
-    switch_or_attach "$session"
-  fi
-  ;;
-esac
+  ctrl-w)
+    if [ -n "$sid" ]; then
+      echo -n "New window name (empty for default): "
+      read -r new_window
+      name_args=()
+      [ -n "$new_window" ] && name_args=(-n "$new_window")
+      new_wid=$(tmux new-window -d -P -F '#{window_id}' -t "$sid:" $name_args)
+      tmux select-window -t "$new_wid"
+      switch_or_attach "$sid"
+      exit 0
+    fi
+    ;;
+
+  ctrl-r)
+    if [ "$type" = "S" ]; then
+      session=$(tmux display-message -p -t "$sid" '#{session_name}')
+      echo -n "New name for '$session': "
+      read -r new_name
+      if [ -n "$new_name" ]; then
+        icon=$(select_icon)
+        tmux rename-session -t "$sid" "${icon:+$icon }$new_name"
+      fi
+    elif [ "$type" = "W" ]; then
+      window=$(tmux display-message -p -t "$wid" '#{window_name}')
+      echo -n "New name for window '$window': "
+      read -r new_name
+      if [ -n "$new_name" ]; then
+        tmux rename-window -t "$wid" "$new_name"
+      fi
+    fi
+    ;;
+
+  *)
+    if [ "$type" = "W" ]; then
+      tmux select-window -t "$wid"
+    fi
+    if [ -n "$sid" ]; then
+      switch_or_attach "$sid"
+    fi
+    exit 0
+    ;;
+  esac
+done
